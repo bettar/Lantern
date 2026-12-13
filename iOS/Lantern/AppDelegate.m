@@ -67,6 +67,7 @@ static BOOL ValidHost(NSString *host) {
     UILabel *_status;
     BOOL _busy;
     NSUInteger _generation;
+    NSArray<NSDictionary *> *_knownCommands;
 }
 
 - (void)viewDidLoad {
@@ -88,6 +89,12 @@ static BOOL ValidHost(NSString *host) {
     _status.textAlignment = NSTextAlignmentCenter;
     _status.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
     [_buttons addArrangedSubview:_status];
+    NSMutableArray *defaults = [NSMutableArray array];
+    for (NSInteger n = 1; n <= 8; n++) {
+        [defaults addObject:@{@"id": [NSString stringWithFormat:@"command_%ld", (long)n],
+                              @"label": [NSString stringWithFormat:@"Command %ld", (long)n]}];
+    }
+    _knownCommands = defaults;
     [NSLayoutConstraint activateConstraints:@[
         [scroll.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor],
         [scroll.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor],
@@ -150,12 +157,28 @@ static BOOL ValidHost(NSString *host) {
     }] resume];
 }
 
-- (void)refresh {
-    NSUInteger generation = ++_generation;
-    _busy = NO;
+- (void)showCommands:(NSArray<NSDictionary *> *)commands enabled:(BOOL)enabled {
     for (UIView *view in _buttons.arrangedSubviews.copy) {
         if (view != _status) { [_buttons removeArrangedSubview:view]; [view removeFromSuperview]; }
     }
+    for (NSDictionary *command in commands) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIButtonConfiguration *configuration = [UIButtonConfiguration filledButtonConfiguration];
+        configuration.title = command[@"label"];
+        button.configuration = configuration;
+        button.accessibilityIdentifier = command[@"id"];
+        button.enabled = enabled;
+        button.titleLabel.numberOfLines = 0;
+        [button.heightAnchor constraintGreaterThanOrEqualToConstant:64].active = YES;
+        [button addTarget:self action:@selector(sendCommand:) forControlEvents:UIControlEventTouchUpInside];
+        [_buttons addArrangedSubview:button];
+    }
+}
+
+- (void)refresh {
+    NSUInteger generation = ++_generation;
+    _busy = NO;
+    [self showCommands:_knownCommands enabled:NO];
     _status.text = @"Connecting…";
     [self requestPath:@"/commands" body:nil completion:^(NSDictionary *response, NSString *error) {
         if (generation != self->_generation) return;
@@ -168,20 +191,11 @@ static BOOL ValidHost(NSString *host) {
             if (![command isKindOfClass:NSDictionary.class] || ![command[@"id"] isKindOfClass:NSString.class] ||
                 ![command[@"label"] isKindOfClass:NSString.class] || ![command[@"id"] length]) {
                 self->_status.text = @"Invalid command list from the Pi.";
-                for (UIView *view in self->_buttons.arrangedSubviews.copy) {
-                    if (view != self->_status) { [self->_buttons removeArrangedSubview:view]; [view removeFromSuperview]; }
-                }
                 return;
             }
-            UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-            button.configuration = [UIButtonConfiguration filledButtonConfiguration];
-            button.configuration.title = command[@"label"];
-            button.accessibilityIdentifier = command[@"id"];
-            button.titleLabel.numberOfLines = 0;
-            [button.heightAnchor constraintGreaterThanOrEqualToConstant:64].active = YES;
-            [button addTarget:self action:@selector(sendCommand:) forControlEvents:UIControlEventTouchUpInside];
-            [self->_buttons addArrangedSubview:button];
         }
+        self->_knownCommands = [commands copy];
+        [self showCommands:self->_knownCommands enabled:YES];
         self->_status.text = [commands count] ? @"Connected" : @"No commands configured on the Pi.";
     }];
 }

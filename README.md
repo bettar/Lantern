@@ -36,7 +36,7 @@ Define `check_status` before using this example. Add or remove entries to change
 1. Open `iOS/Lantern.xcodeproj` in Xcode. In the Lantern target's **Signing & Capabilities**, select your development team and, if needed, change the bundle identifier to a unique one.
 2. Connect an iPhone, select it as the run destination, and build and run. Follow any device trust/developer-mode prompts.
 3. On the iPhone, tap **Setup**, enter the Pi's private IPv4 address (or a working `.local` hostname), port and the same token, then save. Allow Local Network access when iOS asks. The app stores the token in the device Keychain.
-4. Tap a command. The status shows completion or an error. Refresh reloads the button list.
+4. The eight default buttons are visible before connection but disabled. Once the app connects, the Pi's actual command list replaces them and becomes available. Tap a command; the status shows completion or an error. Refresh reloads the button list. If the connection fails, the last list fetched in this app session remains visible but disabled.
 
 The Pi needs a stable address; configure a DHCP reservation if possible. If connection fails, check Wi-Fi, address, port, token, Local Network permission in iOS Settings, and the Pi's firewall. Some routers isolate Wi-Fi clients; disable client isolation on a trusted network.
 
