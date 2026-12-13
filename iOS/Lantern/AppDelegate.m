@@ -58,6 +58,10 @@ static BOOL ValidHost(NSString *host) {
 @interface MainController : UIViewController
 @end
 
+@interface SceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (strong, nonatomic) UIWindow *window;
+@end
+
 @implementation MainController {
     UIStackView *_buttons;
     UILabel *_status;
@@ -268,10 +272,13 @@ static BOOL ValidHost(NSString *host) {
 @end
 
 @implementation AppDelegate
-- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+@end
+
+@implementation SceneDelegate
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)connectionOptions {
+    if (![scene isKindOfClass:UIWindowScene.class]) return;
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     self.window.rootViewController = [[UINavigationController alloc] initWithRootViewController:[MainController new]];
     [self.window makeKeyAndVisible];
-    return YES;
 }
 @end
