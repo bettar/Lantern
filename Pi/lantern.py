@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import socket
+import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -26,8 +27,42 @@ COMMANDS = {
         {"label": "Power off", "action": power_off} if n == 4 else
         {"label": f"Command {n}", "action": lambda n=n: example_action(f"command_{n}")}
     )
-    for n in range(2, 9)
+    for n in range(3, 9)
 }
+
+
+class Camera:
+    def __init__(self):
+        self._lock = threading.Lock()
+
+    def _command(self):
+        try:
+            result = subprocess.run(
+                ["systemctl", "show", "motion", "--property=LoadState", "--property=ActiveState"],
+                capture_output=True, text=True, timeout=5, check=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"Cannot query Motion: {exc}") from exc
+        properties = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        state = properties.get("ActiveState")
+        if properties.get("LoadState") != "loaded" or state not in ("active", "inactive", "failed"):
+            raise RuntimeError(f"Motion is unavailable or changing state: {properties}")
+        on = state == "active"
+        return {"id": "command_2", "label": "Camera Off" if on else "Camera On", "on": not on}
+
+    def command(self):
+        with self._lock:
+            return self._command()
+
+    def set(self, on):
+        with self._lock:
+            status = os.system('sudo systemctl restart motion' if on else 'sudo systemctl stop motion')
+            if status != 0:
+                raise RuntimeError(f"Motion command failed with status {status}")
+            command = self._command()
+            if command["on"] == on:
+                raise RuntimeError("Motion did not reach the requested state")
+            return command
 
 
 class Relay:
@@ -67,10 +102,11 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, token, relay):
+    def __init__(self, address, token, relay, camera):
         super().__init__(address, Handler)
         self.token = token.encode("utf-8")
         self.relay = relay
+        self.camera = camera
 
     def get_request(self):
         connection, address = super().get_request()
@@ -115,7 +151,12 @@ class Handler(BaseHTTPRequestHandler):
             print(f"Cannot report relay state: {exc}", flush=True)
             self.respond(503, {"error": "Relay state unknown; restart the server"})
             return
-        self.respond(200, {"commands": [light] + [{"id": key, "label": value["label"]} for key, value in COMMANDS.items()]})
+        try:
+            camera = self.server.camera.command()
+        except RuntimeError as exc:
+            print(f"Cannot report camera state: {exc}", flush=True)
+            camera = {"id": "command_2", "label": "Camera unavailable", "available": False}
+        self.respond(200, {"commands": [light, camera] + [{"id": key, "label": value["label"]} for key, value in COMMANDS.items()]})
 
     def do_POST(self):
         if not self.authenticated():
@@ -140,22 +181,24 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(400, {"error": "Invalid JSON"})
             return
         command_id = payload.get("id") if isinstance(payload, dict) else None
-        if not isinstance(command_id, str) or (command_id != "command_1" and command_id not in COMMANDS):
+        if not isinstance(command_id, str) or (command_id not in ("command_1", "command_2") and command_id not in COMMANDS):
             self.respond(400, {"error": "Unknown command"})
             return
-        if command_id == "command_1" and not isinstance(payload.get("on"), bool):
-            self.respond(400, {"error": "Light command requires an on/off state"})
+        if command_id in ("command_1", "command_2") and not isinstance(payload.get("on"), bool):
+            self.respond(400, {"error": "Command requires an on/off state"})
             return
         try:
             if command_id == "command_1":
                 command = self.server.relay.set(payload["on"])
+            elif command_id == "command_2":
+                command = self.server.camera.set(payload["on"])
             else:
                 COMMANDS[command_id]["action"]()
         except Exception as exc:
             print(f"Command {command_id} failed: {exc}", flush=True)
             self.respond(500, {"error": "Command failed on the Pi"})
             return
-        self.respond(200, {"ok": True, "command": command} if command_id == "command_1" else {"ok": True})
+        self.respond(200, {"ok": True, "command": command} if command_id in ("command_1", "command_2") else {"ok": True})
 
 
 def main():
@@ -176,7 +219,7 @@ def main():
         parser.error("gpiozero is required on the Raspberry Pi; see README.md")
     relay = Relay(OutputDevice(17, active_high=args.relay_polarity == "active-high", initial_value=False))
     try:
-        with Server((args.host, args.port), token, relay) as server:
+        with Server((args.host, args.port), token, relay, Camera()) as server:
             print(f"Lantern listening on {args.host}:{args.port}; relay initially off", flush=True)
             try:
                 server.serve_forever()

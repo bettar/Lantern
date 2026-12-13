@@ -27,12 +27,43 @@ class StartupTests(unittest.TestCase):
                 device.close.assert_called_once_with()
 
 
+class CameraTests(unittest.TestCase):
+    def test_motion_state_and_commands(self):
+        camera = lantern.Camera()
+        inactive = SimpleNamespace(stdout="LoadState=loaded\nActiveState=inactive\n")
+        active = SimpleNamespace(stdout="LoadState=loaded\nActiveState=active\n")
+        with patch.object(lantern.subprocess, "run", side_effect=[inactive, active, inactive]), \
+             patch.object(lantern.os, "system", return_value=0) as system:
+            self.assertEqual(camera.command()["label"], "Camera On")
+            self.assertEqual(camera.set(True)["label"], "Camera Off")
+            self.assertEqual(camera.set(False)["label"], "Camera On")
+            self.assertEqual([call.args[0] for call in system.call_args_list],
+                             ["sudo systemctl restart motion", "sudo systemctl stop motion"])
+
+    def test_motion_errors_are_not_reported_as_success(self):
+        camera = lantern.Camera()
+        with patch.object(lantern.os, "system", return_value=256):
+            with self.assertRaises(RuntimeError):
+                camera.set(True)
+        with patch.object(lantern.os, "system", return_value=0), \
+             patch.object(lantern.subprocess, "run", return_value=SimpleNamespace(stdout="LoadState=loaded\nActiveState=inactive\n")):
+            with self.assertRaises(RuntimeError):
+                camera.set(True)
+        for output in ("LoadState=not-found\nActiveState=inactive\n", "LoadState=loaded\nActiveState=activating\n"):
+            with self.subTest(output=output), \
+                 patch.object(lantern.subprocess, "run", return_value=SimpleNamespace(stdout=output)):
+                with self.assertRaises(RuntimeError):
+                    camera.command()
+
+
 class ServerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.device = Mock()
         cls.relay = lantern.Relay(cls.device)
-        cls.server = lantern.Server(("127.0.0.1", 0), "test-token", cls.relay)
+        cls.camera = Mock()
+        cls.camera.command.return_value = {"id": "command_2", "label": "Camera On", "on": True}
+        cls.server = lantern.Server(("127.0.0.1", 0), "test-token", cls.relay, cls.camera)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 
@@ -58,13 +89,28 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(result["commands"]), 8)
         called = []
-        original = lantern.COMMANDS["command_2"]["action"]
-        lantern.COMMANDS["command_2"]["action"] = lambda: called.append(True)
+        original = lantern.COMMANDS["command_3"]["action"]
+        lantern.COMMANDS["command_3"]["action"] = lambda: called.append(True)
         try:
-            self.assertEqual(self.request("POST", "/command", '{"id":"command_2"}'), (200, {"ok": True}))
+            self.assertEqual(self.request("POST", "/command", '{"id":"command_3"}'), (200, {"ok": True}))
             self.assertEqual(called, [True])
         finally:
-            lantern.COMMANDS["command_2"]["action"] = original
+            lantern.COMMANDS["command_3"]["action"] = original
+
+    def test_camera_dispatch_and_unavailability(self):
+        updated = {"id": "command_2", "label": "Camera Off", "on": False}
+        self.camera.set.return_value = updated
+        self.camera.set.reset_mock()
+        self.assertEqual(self.request("POST", "/command", '{"id":"command_2","on":true}'),
+                         (200, {"ok": True, "command": updated}))
+        self.camera.set.assert_called_once_with(True)
+        self.assertEqual(self.request("POST", "/command", '{"id":"command_2"}')[0], 400)
+        with patch.object(self.camera, "command", side_effect=RuntimeError("not found")):
+            status, response = self.request("GET", "/commands")
+            self.assertEqual(status, 200)
+            self.assertEqual(response["commands"][1],
+                             {"id": "command_2", "label": "Camera unavailable", "available": False})
+            self.assertEqual(len(response["commands"]), 8)
 
     def test_light_on_off_and_refresh(self):
         self.relay.set(False)
@@ -114,14 +160,14 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/missing")[0], 404)
 
     def test_action_failure_is_reported(self):
-        original = lantern.COMMANDS["command_2"]["action"]
+        original = lantern.COMMANDS["command_3"]["action"]
         def fail():
             raise RuntimeError("test failure")
-        lantern.COMMANDS["command_2"]["action"] = fail
+        lantern.COMMANDS["command_3"]["action"] = fail
         try:
-            self.assertEqual(self.request("POST", "/command", '{"id":"command_2"}')[0], 500)
+            self.assertEqual(self.request("POST", "/command", '{"id":"command_3"}')[0], 500)
         finally:
-            lantern.COMMANDS["command_2"]["action"] = original
+            lantern.COMMANDS["command_3"]["action"] = original
 
 
 if __name__ == "__main__":

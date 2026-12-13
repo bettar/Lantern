@@ -92,7 +92,7 @@ static BOOL ValidHost(NSString *host) {
     NSMutableArray *defaults = [NSMutableArray array];
     for (NSInteger n = 1; n <= 8; n++) {
         [defaults addObject:@{@"id": [NSString stringWithFormat:@"command_%ld", (long)n],
-                              @"label": n == 1 ? @"Light On" : (n == 4 ? @"Power off" : [NSString stringWithFormat:@"Command %ld", (long)n])}];
+                              @"label": n == 1 ? @"Light On" : (n == 2 ? @"Camera On" : (n == 4 ? @"Power off" : [NSString stringWithFormat:@"Command %ld", (long)n]))}];
     }
     _knownCommands = defaults;
     [NSLayoutConstraint activateConstraints:@[
@@ -167,7 +167,7 @@ static BOOL ValidHost(NSString *host) {
         configuration.title = command[@"label"];
         button.configuration = configuration;
         button.accessibilityIdentifier = command[@"id"];
-        button.enabled = enabled;
+        button.enabled = enabled && ![command[@"available"] isEqual:@NO];
         button.titleLabel.numberOfLines = 0;
         [button.heightAnchor constraintGreaterThanOrEqualToConstant:64].active = YES;
         [button addTarget:self action:@selector(commandTapped:) forControlEvents:UIControlEventTouchUpInside];
@@ -197,6 +197,11 @@ static BOOL ValidHost(NSString *host) {
         self->_knownCommands = [commands copy];
         [self showCommands:self->_knownCommands enabled:YES];
         self->_status.text = [commands count] ? @"Connected" : @"No commands configured on the Pi.";
+        for (NSDictionary *command in commands) {
+            if ([command[@"id"] isEqualToString:@"command_2"] && [command[@"available"] isEqual:@NO]) {
+                self->_status.text = @"Connected. Camera unavailable; check Motion on the Pi and refresh.";
+            }
+        }
     }];
 }
 
@@ -220,14 +225,15 @@ static BOOL ValidHost(NSString *host) {
     if (_busy) return;
     NSString *commandID = sender.accessibilityIdentifier;
     NSMutableDictionary *body = [@{@"id": commandID} mutableCopy];
-    if ([commandID isEqualToString:@"command_1"]) {
-        NSDictionary *light = nil;
+    BOOL isStateful = [commandID isEqualToString:@"command_1"] || [commandID isEqualToString:@"command_2"];
+    if (isStateful) {
+        NSDictionary *current = nil;
         for (NSDictionary *command in _knownCommands) {
-            if ([command[@"id"] isEqualToString:commandID]) { light = command; break; }
+            if ([command[@"id"] isEqualToString:commandID]) { current = command; break; }
         }
-        id desired = light[@"on"];
+        id desired = current[@"on"];
         if (!desired || CFGetTypeID((__bridge CFTypeRef)desired) != CFBooleanGetTypeID()) {
-            _status.text = @"The Pi did not report the light state. Update the Pi server and refresh.";
+            _status.text = @"The Pi did not report the device state. Update the Pi server and refresh.";
             return;
         }
         body[@"on"] = desired;
@@ -255,13 +261,13 @@ static BOOL ValidHost(NSString *host) {
             self->_status.text = @"Power-off request accepted. The Pi may disconnect.";
             return;
         }
-        if ([commandID isEqualToString:@"command_1"]) {
+        if (isStateful) {
             id updated = response[@"command"];
             id on = [updated isKindOfClass:NSDictionary.class] ? updated[@"on"] : nil;
             if (![updated isKindOfClass:NSDictionary.class] || ![updated[@"id"] isEqual:commandID] ||
                 ![updated[@"label"] isKindOfClass:NSString.class] || !on ||
                 CFGetTypeID((__bridge CFTypeRef)on) != CFBooleanGetTypeID()) {
-                self->_status.text = @"Invalid light state from the Pi. Refresh to synchronize.";
+                self->_status.text = @"Invalid device state from the Pi. Refresh to synchronize.";
                 return;
             }
             NSMutableArray *commands = [self->_knownCommands mutableCopy];

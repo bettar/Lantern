@@ -6,20 +6,22 @@ A small, offline iPhone-to-Raspberry Pi command panel. The iOS app (Objective-C,
 
 The first button controls a relay on **BCM GPIO 17** (physical header pin 11). Its label shows the next action: **Light On** when the Pi last set the relay off, and **Light Off** when it last set it on. The Pi starts with the relay commanded off. Labels reflect the last successfully commanded GPIO state, not a sensor measurement of the actual relay or light. If another client changes the light, tap Refresh to update the display.
 
+The second button controls the Pi's `motion` systemd service. **Camera On** runs `sudo systemctl restart motion`; **Camera Off** runs `sudo systemctl stop motion`. The label shows the next action based on the service's reported state, not whether the camera is actually recording. Install and configure Motion on the Pi, and allow the server account to run these two commands through sudo without an interactive password. If the service is missing, changing state, or its status cannot be queried, the camera button is unavailable; check Motion and tap Refresh. External service changes appear after Refresh.
+
 The fourth button, **Power off**, asks for confirmation and then runs `sudo poweroff` on the Pi. The server account must be permitted to run that command through sudo without an interactive password; configure only the required privilege using the Pi's sudo policy. Otherwise the command can fail or wait for a password. Shutdown can interrupt the connection before a reply arrives; a timeout does not establish whether the Pi powered off.
 
-Commands 2, 3 and 5–8 only print a message on the Pi. Edit the `COMMANDS` dictionary in `Pi/lantern.py` to replace these example handlers with your own Python functions. Each command has a stable ID, a label, and an `action` callable. For example:
+Commands 3 and 5–8 only print a message on the Pi. Edit the `COMMANDS` dictionary in `Pi/lantern.py` to replace these example handlers with your own Python functions. Each command has a stable ID, a label, and an `action` callable. For example:
 
 ```python
 def turn_light_on():
     print("Replace this with your device-specific code")
 
 COMMANDS = {
-    "command_2": {"label": "Example action", "action": turn_light_on},
+    "command_3": {"label": "Example action", "action": turn_light_on},
 }
 ```
 
-Add or remove entries to change the other buttons; `command_1` is reserved for the relay. The app obtains labels and IDs from the Pi when it connects or when you tap Refresh. Handlers run on request threads; synchronize any shared hardware or state as needed. A successful response means the Python function returned without an exception; it does not independently verify physical effects.
+Add or remove entries to change the other buttons; `command_1` is reserved for the relay and `command_2` for Motion. The app obtains labels and IDs from the Pi when it connects or when you tap Refresh. Handlers run on request threads; synchronize any shared hardware or state as needed. A successful response means the Python function returned without an exception; it does not independently verify physical effects.
 
 ## Relay precautions
 
@@ -53,9 +55,9 @@ The Pi needs a stable address; configure a DHCP reservation if possible. If conn
 
 The protocol uses HTTP on the LAN, **not encrypted TLS**. The token and commands are visible to anyone able to observe LAN traffic, and a malicious LAN device could impersonate the Pi. Use only a trusted, isolated network; do not expose or forward the port to the Internet, and do not use it for safety-critical actions. Keep the token secret. A token limits accidental or unauthorized requests but does not protect against a network observer.
 
-The server listens on all interfaces by default; `--host` can restrict it to the Pi's Wi-Fi IP. It does not execute arbitrary shell commands received over the network: only the relay command and IDs in `COMMANDS` are dispatched. Commands may run concurrently if multiple clients send requests; relay operations are serialized. A network timeout does **not** prove a command did not run: the app disables the buttons after an error until Refresh. Light requests specify the desired state rather than blindly toggling it.
+The server listens on all interfaces by default; `--host` can restrict it to the Pi's Wi-Fi IP. It does not execute arbitrary shell commands received over the network: only the relay, camera and IDs in `COMMANDS` are dispatched. Commands may run concurrently if multiple clients send requests; relay operations and camera operations are each serialized. A network timeout does **not** prove a command did not run: the app disables the buttons after an error until Refresh. Light and camera requests specify the desired state rather than blindly toggling it.
 
-The app only accepts RFC 1918 private IPv4, IPv4 link-local, or `.local` names, and never needs a public Internet endpoint. The token is sent in the `Authorization: Bearer ...` header. `GET /commands` returns `{"commands":[{"id":"...","label":"..."}]}`. The light entry also has an `on` boolean indicating the next requested state. `POST /command` accepts `{"id":"command_1","on":true}` or `false` for the light, and `{"id":"..."}` for other commands; on success it returns `{"ok":true}` plus an updated `command` for the light. Errors have an `error` string and a non-2xx status. If a GPIO operation fails, the server refuses further light operations and reports an unknown state until restarted.
+The app only accepts RFC 1918 private IPv4, IPv4 link-local, or `.local` names, and never needs a public Internet endpoint. The token is sent in the `Authorization: Bearer ...` header. `GET /commands` returns `{"commands":[{"id":"...","label":"..."}]}`. The light and camera entries also have an `on` boolean indicating the next requested state; an unavailable camera has `"available":false` instead. `POST /command` accepts `{"id":"command_1","on":true}` or `false` for the light, the same format with `command_2` for the camera, and `{"id":"..."}` for other commands; on success it returns `{"ok":true}` plus an updated `command` for the light or camera. Errors have an `error` string and a non-2xx status. If a GPIO operation fails, the server refuses further light operations and reports an unknown state until restarted.
 
 ## Server tests
 
