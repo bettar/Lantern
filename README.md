@@ -1,35 +1,42 @@
 # Lantern
 
-A small, offline iPhone-to-Raspberry Pi command panel. The iOS app (Objective-C, iOS 15 or later) talks directly to a Python 3.9+ server over the local Wi-Fi network. No cloud account, third-party packages, or Internet connection is required during operation.
+A small, offline iPhone-to-Raspberry Pi command panel. The iOS app (Objective-C, iOS 15 or later) talks directly to a Python 3.9+ server over the local Wi-Fi network. The Pi needs the `gpiozero` package and a working GPIO backend; no Internet connection is required during operation.
 
 ## What the buttons do
 
-The eight initial commands **only print a message on the Pi**. The intended real-world actions were not specified, so edit `Pi/lantern.py` to replace the example handlers with your own Python functions. Each command has a stable ID, a label, and an `action` callable. For example:
+The first button controls a relay on **BCM GPIO 17** (physical header pin 11). Its label shows the next action: **Light On** when the Pi last set the relay off, and **Light Off** when it last set it on. The Pi starts with the relay commanded off. Labels reflect the last successfully commanded GPIO state, not a sensor measurement of the actual relay or light. If another client changes the light, tap Refresh to update the display.
+
+Commands 2–8 only print a message on the Pi. Edit the `COMMANDS` dictionary in `Pi/lantern.py` to replace these example handlers with your own Python functions. Each command has a stable ID, a label, and an `action` callable. For example:
 
 ```python
 def turn_light_on():
     print("Replace this with your device-specific code")
 
 COMMANDS = {
-    "light_on": {"label": "Turn light on", "action": turn_light_on},
-    "status": {"label": "Check status", "action": check_status},
+    "command_2": {"label": "Example action", "action": turn_light_on},
 }
 ```
 
-Define `check_status` before using this example. Add or remove entries to change the buttons; the app obtains labels and IDs from the Pi when it connects or when you tap Refresh. Handlers run on request threads; synchronize any shared hardware or state as needed. A successful response means the Python function returned without an exception; it does not independently verify physical effects.
+Add or remove entries to change the other buttons; `command_1` is reserved for the relay. The app obtains labels and IDs from the Pi when it connects or when you tap Refresh. Handlers run on request threads; synchronize any shared hardware or state as needed. A successful response means the Python function returned without an exception; it does not independently verify physical effects.
+
+## Relay precautions
+
+The relay module's input polarity is **not yet known**. Check its documentation before choosing `active-low` or `active-high`; the script refuses to start without an explicit choice. Do not guess: the wrong setting can energize the relay instead of turning it off. Use a relay module and driver compatible with the Pi's 3.3 V GPIO; never connect a bare relay coil or mains voltage directly to a GPIO pin. Have a qualified electrician handle any mains wiring.
+
+The off command applies only after the script successfully configures the GPIO. Boot, power loss, crashes and pin release can leave the GPIO floating or in another state; use suitable hardware fail-safe circuitry if the load could be hazardous. On normal shutdown the script attempts to turn the relay off before releasing the pin, but cannot guarantee its physical state afterward. Do not use this software for safety-critical control.
 
 ## Start the Pi
 
-1. Copy the `Pi` directory to the Raspberry Pi. Connect it and the iPhone to the same Wi-Fi network. Find the Pi's private IPv4 address, for example using `hostname -I`; use the address for the Wi-Fi interface.
+1. Copy the `Pi` directory to the Raspberry Pi. Connect it and the iPhone to the same Wi-Fi network. Find the Pi's private IPv4 address, for example using `hostname -I`; use the address for the Wi-Fi interface. Raspberry Pi OS needs `gpiozero` and a compatible GPIO backend (such as `lgpio` on recent Raspberry Pi OS); install the appropriate OS packages if missing. Installation may require Internet or an offline package source.
 2. Choose a long random token containing only printable ASCII characters without spaces. Generate one locally, for example `python3 -c 'import secrets; print(secrets.token_hex(32))'`. Save it securely.
 3. In a terminal, set the token and start the server:
 
    ```sh
    export LANTERN_TOKEN='replace-with-your-token'
-   python3 lantern.py
+   python3 lantern.py --relay-polarity YOUR_RELAY_POLARITY
    ```
 
-   Run these commands from the `Pi` directory. The default port is 8765; `python3 lantern.py --port 8766` changes it. Ctrl-C stops the server. To use it after a reboot, arrange for your own service manager to start it with the token in a protected environment file.
+   Run these commands from the `Pi` directory. Replace `YOUR_RELAY_POLARITY` with `active-low` or `active-high` once you know which matches your relay. The default port is 8765; add `--port 8766` to change it. Ctrl-C stops the server. To use it after a reboot, arrange for your own service manager to start it with the token in a protected environment file.
 
 ## Install and use the app
 
@@ -44,9 +51,9 @@ The Pi needs a stable address; configure a DHCP reservation if possible. If conn
 
 The protocol uses HTTP on the LAN, **not encrypted TLS**. The token and commands are visible to anyone able to observe LAN traffic, and a malicious LAN device could impersonate the Pi. Use only a trusted, isolated network; do not expose or forward the port to the Internet, and do not use it for safety-critical actions. Keep the token secret. A token limits accidental or unauthorized requests but does not protect against a network observer.
 
-The server listens on all interfaces by default; `--host` can restrict it to the Pi's Wi-Fi IP. It does not execute arbitrary shell commands received over the network: only IDs in `COMMANDS` are dispatched. Commands may run concurrently if multiple clients send requests. A network timeout does **not** prove a command did not run; avoid retrying non-idempotent actions blindly.
+The server listens on all interfaces by default; `--host` can restrict it to the Pi's Wi-Fi IP. It does not execute arbitrary shell commands received over the network: only the relay command and IDs in `COMMANDS` are dispatched. Commands may run concurrently if multiple clients send requests; relay operations are serialized. A network timeout does **not** prove a command did not run: the app disables the buttons after an error until Refresh. Light requests specify the desired state rather than blindly toggling it.
 
-The app only accepts RFC 1918 private IPv4, IPv4 link-local, or `.local` names, and never needs a public Internet endpoint. The token is sent in the `Authorization: Bearer ...` header. `GET /commands` returns `{"commands":[{"id":"...","label":"..."}]}` and `POST /command` accepts `{"id":"..."}` and returns `{"ok":true}` on success. Errors have an `error` string and a non-2xx status.
+The app only accepts RFC 1918 private IPv4, IPv4 link-local, or `.local` names, and never needs a public Internet endpoint. The token is sent in the `Authorization: Bearer ...` header. `GET /commands` returns `{"commands":[{"id":"...","label":"..."}]}`. The light entry also has an `on` boolean indicating the next requested state. `POST /command` accepts `{"id":"command_1","on":true}` or `false` for the light, and `{"id":"..."}` for other commands; on success it returns `{"ok":true}` plus an updated `command` for the light. Errors have an `error` string and a non-2xx status. If a GPIO operation fails, the server refuses further light operations and reports an unknown state until restarted.
 
 ## Server tests
 

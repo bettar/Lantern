@@ -92,7 +92,7 @@ static BOOL ValidHost(NSString *host) {
     NSMutableArray *defaults = [NSMutableArray array];
     for (NSInteger n = 1; n <= 8; n++) {
         [defaults addObject:@{@"id": [NSString stringWithFormat:@"command_%ld", (long)n],
-                              @"label": [NSString stringWithFormat:@"Command %ld", (long)n]}];
+                              @"label": n == 1 ? @"Light On" : [NSString stringWithFormat:@"Command %ld", (long)n]}];
     }
     _knownCommands = defaults;
     [NSLayoutConstraint activateConstraints:@[
@@ -202,15 +202,52 @@ static BOOL ValidHost(NSString *host) {
 
 - (void)sendCommand:(UIButton *)sender {
     if (_busy) return;
+    NSString *commandID = sender.accessibilityIdentifier;
+    NSMutableDictionary *body = [@{@"id": commandID} mutableCopy];
+    if ([commandID isEqualToString:@"command_1"]) {
+        NSDictionary *light = nil;
+        for (NSDictionary *command in _knownCommands) {
+            if ([command[@"id"] isEqualToString:commandID]) { light = command; break; }
+        }
+        id desired = light[@"on"];
+        if (!desired || CFGetTypeID((__bridge CFTypeRef)desired) != CFBooleanGetTypeID()) {
+            _status.text = @"The Pi did not report the light state. Update the Pi server and refresh.";
+            return;
+        }
+        body[@"on"] = desired;
+    }
     _busy = YES;
+    self.navigationItem.leftBarButtonItem.enabled = NO;
+    self.navigationItem.rightBarButtonItem.enabled = NO;
     NSUInteger generation = _generation;
     for (UIView *view in _buttons.arrangedSubviews) if ([view isKindOfClass:UIButton.class]) ((UIButton *)view).enabled = NO;
     _status.text = @"Sending…";
-    [self requestPath:@"/command" body:@{@"id": sender.accessibilityIdentifier} completion:^(NSDictionary *response, NSString *error) {
+    [self requestPath:@"/command" body:body completion:^(NSDictionary *response, NSString *error) {
         if (generation != self->_generation) return;
         self->_busy = NO;
-        for (UIView *view in self->_buttons.arrangedSubviews) if ([view isKindOfClass:UIButton.class]) ((UIButton *)view).enabled = YES;
-        self->_status.text = error ?: ([response[@"ok"] isEqual:@YES] ? @"Command completed." : @"Invalid response from the Pi.");
+        self.navigationItem.leftBarButtonItem.enabled = YES;
+        self.navigationItem.rightBarButtonItem.enabled = YES;
+        if (error || ![response[@"ok"] isEqual:@YES]) {
+            self->_status.text = [NSString stringWithFormat:@"%@ Refresh to synchronize before trying again.", error ?: @"Invalid response from the Pi."];
+            return;
+        }
+        if ([commandID isEqualToString:@"command_1"]) {
+            id updated = response[@"command"];
+            id on = [updated isKindOfClass:NSDictionary.class] ? updated[@"on"] : nil;
+            if (![updated isKindOfClass:NSDictionary.class] || ![updated[@"id"] isEqual:commandID] ||
+                ![updated[@"label"] isKindOfClass:NSString.class] || !on ||
+                CFGetTypeID((__bridge CFTypeRef)on) != CFBooleanGetTypeID()) {
+                self->_status.text = @"Invalid light state from the Pi. Refresh to synchronize.";
+                return;
+            }
+            NSMutableArray *commands = [self->_knownCommands mutableCopy];
+            for (NSUInteger i = 0; i < commands.count; i++) {
+                if ([commands[i][@"id"] isEqualToString:commandID]) { commands[i] = updated; break; }
+            }
+            self->_knownCommands = commands;
+        }
+        [self showCommands:self->_knownCommands enabled:YES];
+        self->_status.text = @"Command completed.";
     }];
 }
 @end
