@@ -5,9 +5,11 @@ import argparse
 import hmac
 import json
 import os
+import shutil
 import socket
 import subprocess
 import threading
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -22,8 +24,43 @@ def power_off():
         raise RuntimeError(f"sudo poweroff failed with status {status}")
 
 
+_stats_lock = threading.Lock()
+
+
+def announce_stats():
+    if not _stats_lock.acquire(blocking=False):
+        raise RuntimeError("Stats announcement is already in progress")
+    try:
+        now = datetime.now().astimezone()
+        speak(now.strftime("Today is %A, %d %B %Y. The time is %H:%M."))
+        path = "/media/usbstick"
+        if not os.path.ismount(path):
+            raise RuntimeError("USB disk is not mounted at /media/usbstick")
+        try:
+            usage = shutil.disk_usage(path)
+        except OSError as exc:
+            raise RuntimeError("Could not read USB disk usage") from exc
+        available = usage.used + usage.free
+        if available <= 0:
+            raise RuntimeError("USB disk usage is unavailable")
+        percent = (usage.used * 100 + available - 1) // available
+        speak(f"USB disk usage is {percent} percent.")
+    finally:
+        _stats_lock.release()
+
+
+def speak(message):
+    try:
+        subprocess.run(["espeak", message], check=True, timeout=30)
+    except FileNotFoundError as exc:
+        raise RuntimeError("eSpeak is not installed on the Pi") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("eSpeak failed or timed out on the Pi") from exc
+
+
 COMMANDS = {
     f"command_{n}": (
+        {"label": "Stats", "action": announce_stats} if n == 3 else
         {"label": "Power off", "action": power_off} if n == 4 else
         {"label": f"Command {n}", "action": lambda n=n: example_action(f"command_{n}")}
     )
@@ -196,7 +233,8 @@ class Handler(BaseHTTPRequestHandler):
                 COMMANDS[command_id]["action"]()
         except Exception as exc:
             print(f"Command {command_id} failed: {exc}", flush=True)
-            self.respond(500, {"error": "Command failed on the Pi"})
+            message = str(exc) if command_id == "command_3" and isinstance(exc, RuntimeError) else "Command failed on the Pi"
+            self.respond(500, {"error": message})
             return
         self.respond(200, {"ok": True, "command": command} if command_id in ("command_1", "command_2") else {"ok": True})
 

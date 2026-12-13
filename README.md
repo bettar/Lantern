@@ -8,20 +8,22 @@ The first button controls a relay on **BCM GPIO 17** (physical header pin 11). I
 
 The second button controls the Pi's `motion` systemd service. **Camera On** runs `sudo systemctl restart motion`; **Camera Off** runs `sudo systemctl stop motion`. The label shows the next action based on the service's reported state, not whether the camera is actually recording. Install and configure Motion on the Pi, and allow the server account to run these two commands through sudo without an interactive password. If the service is missing, changing state, or its status cannot be queried, the camera button is unavailable; check Motion and tap Refresh. External service changes appear after Refresh.
 
+The third button, **Stats**, uses `espeak` twice on the Pi: first for its local date and time, then for disk usage at `/media/usbstick`. Install `espeak`, configure a working audio output for the server account, and mount the USB disk there. The spoken date and time depend on the Pi's clock and timezone; an offline Pi may need a real-time clock or manual time setting. Usage is rounded up to a whole percent of used space divided by used plus space available to ordinary users, like `df`. If the disk is not mounted, the date and time are still spoken, but the app reports an error instead of announcing the root filesystem's usage. Only one Stats announcement can run at a time.
+
 The fourth button, **Power off**, asks for confirmation and then runs `sudo poweroff` on the Pi. The server account must be permitted to run that command through sudo without an interactive password; configure only the required privilege using the Pi's sudo policy. Otherwise the command can fail or wait for a password. Shutdown can interrupt the connection before a reply arrives; a timeout does not establish whether the Pi powered off.
 
-Commands 3 and 5–8 only print a message on the Pi. Edit the `COMMANDS` dictionary in `Pi/lantern.py` to replace these example handlers with your own Python functions. Each command has a stable ID, a label, and an `action` callable. For example:
+Commands 5–8 only print a message on the Pi. Edit the `COMMANDS` dictionary in `Pi/lantern.py` to replace these example handlers with your own Python functions. Each command has a stable ID, a label, and an `action` callable. For example:
 
 ```python
 def turn_light_on():
     print("Replace this with your device-specific code")
 
 COMMANDS = {
-    "command_3": {"label": "Example action", "action": turn_light_on},
+    "command_5": {"label": "Example action", "action": turn_light_on},
 }
 ```
 
-Add or remove entries to change the other buttons; `command_1` is reserved for the relay and `command_2` for Motion. The app obtains labels and IDs from the Pi when it connects or when you tap Refresh. Handlers run on request threads; synchronize any shared hardware or state as needed. A successful response means the Python function returned without an exception; it does not independently verify physical effects.
+Add or remove entries to change the other buttons; commands 1–4 are used by the relay, Motion, Stats and power off. The app obtains labels and IDs from the Pi when it connects or when you tap Refresh. Handlers run on request threads; synchronize any shared hardware or state as needed. A successful response means the Python function returned without an exception; it does not independently verify physical effects.
 
 ## Relay precautions
 

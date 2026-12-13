@@ -89,13 +89,43 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(result["commands"]), 8)
         called = []
-        original = lantern.COMMANDS["command_3"]["action"]
-        lantern.COMMANDS["command_3"]["action"] = lambda: called.append(True)
+        original = lantern.COMMANDS["command_5"]["action"]
+        lantern.COMMANDS["command_5"]["action"] = lambda: called.append(True)
         try:
-            self.assertEqual(self.request("POST", "/command", '{"id":"command_3"}'), (200, {"ok": True}))
+            self.assertEqual(self.request("POST", "/command", '{"id":"command_5"}'), (200, {"ok": True}))
             self.assertEqual(called, [True])
         finally:
-            lantern.COMMANDS["command_3"]["action"] = original
+            lantern.COMMANDS["command_5"]["action"] = original
+
+    def test_stats_speaks_time_then_disk_usage(self):
+        commands = self.request("GET", "/commands")[1]["commands"]
+        self.assertEqual(commands[2], {"id": "command_3", "label": "Stats"})
+        with patch.object(lantern, "datetime") as clock, \
+             patch.object(lantern.os.path, "ismount", return_value=True) as mounted, \
+             patch.object(lantern.shutil, "disk_usage", return_value=SimpleNamespace(used=251, free=749)) as usage, \
+             patch.object(lantern.subprocess, "run") as run:
+            clock.now.return_value.astimezone.return_value.strftime.return_value = "Date and time"
+            self.assertEqual(self.request("POST", "/command", '{"id":"command_3"}'), (200, {"ok": True}))
+            mounted.assert_called_once_with("/media/usbstick")
+            usage.assert_called_once_with("/media/usbstick")
+            self.assertEqual([call.args[0] for call in run.call_args_list],
+                             [["espeak", "Date and time"], ["espeak", "USB disk usage is 26 percent."]])
+
+    def test_stats_missing_mount_reports_error(self):
+        with patch.object(lantern.os.path, "ismount", return_value=False), \
+             patch.object(lantern.shutil, "disk_usage") as usage, \
+             patch.object(lantern.subprocess, "run") as run:
+            status, response = self.request("POST", "/command", '{"id":"command_3"}')
+            self.assertEqual(status, 500)
+            self.assertIn("not mounted", response["error"])
+            usage.assert_not_called()
+            self.assertEqual(run.call_count, 1)
+
+    def test_stats_missing_espeak_reports_error(self):
+        with patch.object(lantern.subprocess, "run", side_effect=FileNotFoundError):
+            status, response = self.request("POST", "/command", '{"id":"command_3"}')
+            self.assertEqual(status, 500)
+            self.assertIn("eSpeak is not installed", response["error"])
 
     def test_camera_dispatch_and_unavailability(self):
         updated = {"id": "command_2", "label": "Camera Off", "on": False}
@@ -160,14 +190,14 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/missing")[0], 404)
 
     def test_action_failure_is_reported(self):
-        original = lantern.COMMANDS["command_3"]["action"]
+        original = lantern.COMMANDS["command_5"]["action"]
         def fail():
             raise RuntimeError("test failure")
-        lantern.COMMANDS["command_3"]["action"] = fail
+        lantern.COMMANDS["command_5"]["action"] = fail
         try:
-            self.assertEqual(self.request("POST", "/command", '{"id":"command_3"}')[0], 500)
+            self.assertEqual(self.request("POST", "/command", '{"id":"command_5"}')[0], 500)
         finally:
-            lantern.COMMANDS["command_3"]["action"] = original
+            lantern.COMMANDS["command_5"]["action"] = original
 
 
 if __name__ == "__main__":

@@ -92,7 +92,7 @@ static BOOL ValidHost(NSString *host) {
     NSMutableArray *defaults = [NSMutableArray array];
     for (NSInteger n = 1; n <= 8; n++) {
         [defaults addObject:@{@"id": [NSString stringWithFormat:@"command_%ld", (long)n],
-                              @"label": n == 1 ? @"Light On" : (n == 2 ? @"Camera On" : (n == 4 ? @"Power off" : [NSString stringWithFormat:@"Command %ld", (long)n]))}];
+                              @"label": n == 1 ? @"Light On" : (n == 2 ? @"Camera On" : (n == 3 ? @"Stats" : (n == 4 ? @"Power off" : [NSString stringWithFormat:@"Command %ld", (long)n])))}];
     }
     _knownCommands = defaults;
     [NSLayoutConstraint activateConstraints:@[
@@ -131,7 +131,8 @@ static BOOL ValidHost(NSString *host) {
     components.host = host;
     components.port = @(port);
     components.path = path;
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:components.URL cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:10];
+    NSTimeInterval timeout = [body[@"id"] isEqualToString:@"command_3"] ? 70 : 10;
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:components.URL cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:timeout];
     [request setValue:[@"Bearer " stringByAppendingString:token] forHTTPHeaderField:@"Authorization"];
     if (body) {
         request.HTTPMethod = @"POST";
