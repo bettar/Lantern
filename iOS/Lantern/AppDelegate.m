@@ -92,7 +92,7 @@ static BOOL ValidHost(NSString *host) {
     NSMutableArray *defaults = [NSMutableArray array];
     for (NSInteger n = 1; n <= 8; n++) {
         [defaults addObject:@{@"id": [NSString stringWithFormat:@"command_%ld", (long)n],
-                              @"label": n == 1 ? @"Light On" : [NSString stringWithFormat:@"Command %ld", (long)n]}];
+                              @"label": n == 1 ? @"Light On" : (n == 4 ? @"Power off" : [NSString stringWithFormat:@"Command %ld", (long)n])}];
     }
     _knownCommands = defaults;
     [NSLayoutConstraint activateConstraints:@[
@@ -170,7 +170,7 @@ static BOOL ValidHost(NSString *host) {
         button.enabled = enabled;
         button.titleLabel.numberOfLines = 0;
         [button.heightAnchor constraintGreaterThanOrEqualToConstant:64].active = YES;
-        [button addTarget:self action:@selector(sendCommand:) forControlEvents:UIControlEventTouchUpInside];
+        [button addTarget:self action:@selector(commandTapped:) forControlEvents:UIControlEventTouchUpInside];
         [_buttons addArrangedSubview:button];
     }
 }
@@ -198,6 +198,22 @@ static BOOL ValidHost(NSString *host) {
         [self showCommands:self->_knownCommands enabled:YES];
         self->_status.text = [commands count] ? @"Connected" : @"No commands configured on the Pi.";
     }];
+}
+
+- (void)commandTapped:(UIButton *)sender {
+    if (_busy) return;
+    if (![sender.accessibilityIdentifier isEqualToString:@"command_4"]) {
+        [self sendCommand:sender];
+        return;
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Power off the Pi?"
+                                                                   message:@"The Pi will shut down and disconnect."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Power off" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        [self sendCommand:sender];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)sendCommand:(UIButton *)sender {
@@ -228,7 +244,15 @@ static BOOL ValidHost(NSString *host) {
         self.navigationItem.leftBarButtonItem.enabled = YES;
         self.navigationItem.rightBarButtonItem.enabled = YES;
         if (error || ![response[@"ok"] isEqual:@YES]) {
-            self->_status.text = [NSString stringWithFormat:@"%@ Refresh to synchronize before trying again.", error ?: @"Invalid response from the Pi."];
+            if ([commandID isEqualToString:@"command_4"]) {
+                self->_status.text = [NSString stringWithFormat:@"%@ The Pi may be shutting down; check it before retrying.", error ?: @"Invalid response from the Pi."];
+            } else {
+                self->_status.text = [NSString stringWithFormat:@"%@ Refresh to synchronize before trying again.", error ?: @"Invalid response from the Pi."];
+            }
+            return;
+        }
+        if ([commandID isEqualToString:@"command_4"]) {
+            self->_status.text = @"Power-off request accepted. The Pi may disconnect.";
             return;
         }
         if ([commandID isEqualToString:@"command_1"]) {

@@ -6,7 +6,9 @@ A small, offline iPhone-to-Raspberry Pi command panel. The iOS app (Objective-C,
 
 The first button controls a relay on **BCM GPIO 17** (physical header pin 11). Its label shows the next action: **Light On** when the Pi last set the relay off, and **Light Off** when it last set it on. The Pi starts with the relay commanded off. Labels reflect the last successfully commanded GPIO state, not a sensor measurement of the actual relay or light. If another client changes the light, tap Refresh to update the display.
 
-Commands 2–8 only print a message on the Pi. Edit the `COMMANDS` dictionary in `Pi/lantern.py` to replace these example handlers with your own Python functions. Each command has a stable ID, a label, and an `action` callable. For example:
+The fourth button, **Power off**, asks for confirmation and then runs `sudo poweroff` on the Pi. The server account must be permitted to run that command through sudo without an interactive password; configure only the required privilege using the Pi's sudo policy. Otherwise the command can fail or wait for a password. Shutdown can interrupt the connection before a reply arrives; a timeout does not establish whether the Pi powered off.
+
+Commands 2, 3 and 5–8 only print a message on the Pi. Edit the `COMMANDS` dictionary in `Pi/lantern.py` to replace these example handlers with your own Python functions. Each command has a stable ID, a label, and an `action` callable. For example:
 
 ```python
 def turn_light_on():

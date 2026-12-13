@@ -85,6 +85,16 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/command", '{"id":"command_1"}')[0], 400)
         self.assertEqual(self.request("POST", "/command", '{"id":"command_1","on":1}')[0], 400)
 
+    def test_power_off_command(self):
+        commands = self.request("GET", "/commands")[1]["commands"]
+        self.assertEqual(commands[3], {"id": "command_4", "label": "Power off"})
+        with patch.object(lantern.os, "system", return_value=0) as system:
+            self.assertEqual(self.request("POST", "/command", '{"id":"command_4"}'), (200, {"ok": True}))
+            system.assert_called_once_with("sudo poweroff")
+        with patch.object(lantern.os, "system", return_value=256) as system:
+            self.assertEqual(self.request("POST", "/command", '{"id":"command_4"}')[0], 500)
+            system.assert_called_once_with("sudo poweroff")
+
     def test_gpio_failure_marks_state_unknown(self):
         device = Mock()
         device.on.side_effect = RuntimeError("GPIO failed")

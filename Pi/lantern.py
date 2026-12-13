@@ -15,8 +15,17 @@ def example_action(command_id):
     print(f"Received {command_id}", flush=True)
 
 
+def power_off():
+    status = os.system('sudo poweroff')
+    if status != 0:
+        raise RuntimeError(f"sudo poweroff failed with status {status}")
+
+
 COMMANDS = {
-    f"command_{n}": {"label": f"Command {n}", "action": lambda n=n: example_action(f"command_{n}")}
+    f"command_{n}": (
+        {"label": "Power off", "action": power_off} if n == 4 else
+        {"label": f"Command {n}", "action": lambda n=n: example_action(f"command_{n}")}
+    )
     for n in range(2, 9)
 }
 
