@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""Send an SMS through a Mercusys MB115-4G web interface.
+
+Requires Python 3 and the cryptography package. Run with --help for options.
+"""
+
+import argparse
+import base64
+import getpass
+import hashlib
+import hmac
+import http.client
+import http.cookiejar
+import json
+import re
+import secrets
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+try:
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+except ImportError:
+    sys.exit("Missing dependency: install python3-cryptography (or pip install cryptography).")
+
+
+STACK = "0,0,0,0,0,0"
+GSM = set(
+    "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ"
+    " !\"#¤%&'()*+,-./0123456789:;<=>?¡"
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿"
+    "abcdefghijklmnopqrstuvwxyzäöñüà"
+)
+GSM_EXT = set("^{}\\[~]|€")
+
+
+class RouterError(Exception):
+    pass
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RouterError("Router sent an unexpected redirect; refusing to forward session data.")
+
+
+def validate_message(number, message):
+    if not re.fullmatch(r"\+?[0-9]+", number) or len(number) > 20:
+        raise RouterError("Phone number must contain 1–20 characters: digits and an optional leading +.")
+    if not message:
+        raise RouterError("The SMS message is empty.")
+    if any(ord(c) < 32 and c not in "\r\n" for c in message):
+        raise RouterError("The message contains an unsupported control character.")
+    if all(c in GSM or c in GSM_EXT for c in message):
+        size = sum(2 if c in GSM_EXT else 1 for c in message)
+        limit = 765
+    else:
+        size = len(message.encode("utf-16-le")) // 2
+        limit = 335
+    if size > limit:
+        raise RouterError(f"Message exceeds the router's limit ({size} > {limit}).")
+
+
+class Router:
+    def __init__(self, base_url, username, password, context, timeout):
+        self.base = base_url.rstrip("/")
+        self.username = username
+        self.password = password
+        self.timeout = timeout
+        self.context = context
+        self.jar = http.cookiejar.CookieJar()
+        self.http = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.jar),
+            urllib.request.HTTPSHandler(context=context),
+            NoRedirect(),
+        )
+        self.authenticated = False
+        self.cgi_connection = None
+        self.key = "".join(secrets.choice("0123456789") for _ in range(16)).encode()
+        self.iv = "".join(secrets.choice("0123456789") for _ in range(16)).encode()
+        self.scheme = None
+
+    def request(self, path, *, data=None, token=None):
+        headers = {
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "*/*",
+            "Origin": self.base,
+            "Referer": self.base + "/",
+        }
+        if token is not None:
+            headers["TokenID"] = token
+            headers["Content-Type"] = "text/plain"
+        request = urllib.request.Request(self.base + path, data=data, headers=headers)
+        try:
+            with self.http.open(request, timeout=self.timeout) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            raise RouterError(f"{path.split('?')[0]} returned HTTP {exc.code}.") from exc
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+            raise RouterError(f"Network error during {path.split('?')[0]}: {exc.reason if isinstance(exc, urllib.error.URLError) else exc}") from exc
+
+    def json_request(self, path, *, data=None, token=None):
+        try:
+            value = json.loads(self.request(path, data=data, token=token))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise RouterError(f"Invalid JSON response from {path.split('?')[0]}.") from exc
+        if not isinstance(value, dict) or value.get("ret") != 0:
+            raise RouterError(f"{path.split('?')[0]} returned an error or an invalid response.")
+        return value
+
+    def read_parameters(self, *, post, token=None):
+        response = self.json_request("/cgi/getParm", data=b"" if post else None, token=token)
+        try:
+            sequence = int(response["seq"])
+            if "nn" in response and "ee" in response:
+                scheme = "rsa"
+                modulus = int(response["nn"], 16)
+                exponent = int(response["ee"], 16)
+                if modulus.bit_length() != 512 or exponent < 3:
+                    raise ValueError("invalid RSA key")
+                public_key = (modulus, exponent)
+            elif "eccPubKey_X_HEX" in response and "eccPubKey_Y_HEX" in response:
+                scheme = "ecc"
+                x = int(response["eccPubKey_X_HEX"], 16)
+                y = int(response["eccPubKey_Y_HEX"], 16)
+                public_key = ec.EllipticCurvePublicNumbers(x, y, ec.SECP224R1()).public_key()
+            else:
+                raise ValueError("unrecognized key format")
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise RouterError("Invalid router encryption parameters.") from exc
+        if sequence < 0:
+            raise RouterError("Unsupported router encryption parameters.")
+        if self.authenticated and self.scheme != scheme:
+            raise RouterError("Router changed encryption protocol during login.")
+        if not self.authenticated:
+            self.scheme = scheme
+            self.public_key = public_key
+            credentials = (self.username + self.password).encode("utf-8")
+            self.digest = (hashlib.sha256(credentials) if scheme == "ecc"
+                           else hashlib.md5(credentials)).hexdigest()
+        self.sequence = sequence
+
+    def encrypt(self, text):
+        padder = padding.PKCS7(128).padder()
+        padded = padder.update(text.encode("utf-8")) + padder.finalize()
+        encryptor = Cipher(algorithms.AES(self.key), modes.CBC(self.iv)).encryptor()
+        return base64.b64encode(encryptor.update(padded) + encryptor.finalize()).decode("ascii")
+
+    def decrypt(self, encoded):
+        try:
+            ciphertext = base64.b64decode(encoded.strip(), validate=True)
+            decryptor = Cipher(algorithms.AES(self.key), modes.CBC(self.iv)).decryptor()
+            padded = decryptor.update(ciphertext) + decryptor.finalize()
+            unpadder = padding.PKCS7(128).unpadder()
+            return (unpadder.update(padded) + unpadder.finalize()).decode("utf-8")
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise RouterError("Unable to decrypt the router's response.") from exc
+
+    def sign(self, data, plaintext, login=False):
+        prefix = f"key={self.key.decode()}&iv={self.iv.decode()}&" if login else ""
+        text = f"{prefix}h={self.digest}&s={self.sequence + len(data)}".encode("ascii")
+        if self.scheme == "ecc":
+            ephemeral = ec.generate_private_key(ec.SECP224R1())
+            shared = ephemeral.exchange(ec.ECDH(), self.public_key)
+            wrapping_key = hashlib.sha256(shared).digest()[:16]
+            iv = secrets.token_bytes(16)
+            padder = padding.PKCS7(128).padder()
+            padded = padder.update(text) + padder.finalize()
+            encryptor = Cipher(algorithms.AES(wrapping_key), modes.CBC(iv)).encryptor()
+            ciphertext = encryptor.update(padded) + encryptor.finalize()
+            point = ephemeral.public_key().public_numbers()
+            tag = point.x.to_bytes(28, "big") + point.y.to_bytes(28, "big")
+            mac = hmac.new(self.key, plaintext.encode("utf-8"), hashlib.sha256).hexdigest()
+            return json.dumps({"iv": iv.hex(), "ct": ciphertext.hex(),
+                               "tag": tag.hex(), "hmac": mac}, separators=(",", ":"))
+        modulus, exponent = self.public_key
+        parts = []
+        for offset in range(0, len(text), 64):
+            block = text[offset:offset + 64].ljust(64, b"\0")
+            value = int.from_bytes(block, "big")
+            if value >= modulus:
+                raise RouterError("RSA input exceeds the router's modulus.")
+            parts.append(f"{pow(value, exponent, modulus):0128x}")
+        return "".join(parts)
+
+    def login(self):
+        busy = self.json_request("/cgi/getBusy", data=b"")
+        if busy.get("isBusy") not in (0, 1) or busy.get("isLogined") not in (0, 1):
+            raise RouterError("Router returned invalid management-session status.")
+        if busy["isLogined"] != 0:
+            raise RouterError("Another management session is active; log out there first.")
+        if busy["isBusy"] != 0:
+            print("Warning: router reports busy; SMS submission may fail.", file=sys.stderr)
+        self.read_parameters(post=True)
+        plaintext = self.username + "\n" + self.password
+        data = self.encrypt(plaintext)
+        query = urllib.parse.urlencode({
+            "data": data, "sign": self.sign(data, plaintext, login=True), "Action": "1", "LoginStatus": "0"
+        })
+        self.json_request("/cgi/login?" + query, data=b"")
+        self.authenticated = True
+        page = self.request("/").decode("utf-8", errors="replace")
+        match = re.search(r"""var\s+token\s*=\s*["']([^"']+)["']""", page)
+        if not match:
+            raise RouterError("Login did not return the expected page token.")
+        self.token = match.group(1)
+        self.read_parameters(post=False, token=self.token)
+
+    def logout(self):
+        if self.cgi_connection is not None:
+            self.cgi_connection.close()
+            self.cgi_connection = None
+        self.request("/cgi/logout", token=getattr(self, "token", None))
+        self.authenticated = False
+
+    def cgi_request(self, data):
+        url = urllib.parse.urlsplit(self.base)
+        if self.cgi_connection is None:
+            if url.scheme == "https":
+                self.cgi_connection = http.client.HTTPSConnection(
+                    url.hostname, url.port, timeout=self.timeout, context=self.context
+                )
+            else:
+                self.cgi_connection = http.client.HTTPConnection(
+                    url.hostname, url.port, timeout=self.timeout
+                )
+        headers = {
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "*/*",
+            "Origin": self.base,
+            "Referer": self.base + "/",
+            "Content-Type": "text/plain",
+            "TokenID": self.token,
+            "Connection": "keep-alive",
+        }
+        cookie_request = urllib.request.Request(self.base + "/cgi_gdpr")
+        self.jar.add_cookie_header(cookie_request)
+        cookie = cookie_request.get_header("Cookie")
+        if cookie:
+            headers["Cookie"] = cookie
+        try:
+            self.cgi_connection.request("POST", "/cgi_gdpr", body=data, headers=headers)
+            response = self.cgi_connection.getresponse()
+            content = response.read()
+            self.jar.extract_cookies(response, cookie_request)
+        except (OSError, http.client.HTTPException) as exc:
+            self.cgi_connection.close()
+            self.cgi_connection = None
+            raise RouterError(f"Network error during /cgi_gdpr: {exc}") from exc
+        if response.status != 200:
+            raise RouterError(f"/cgi_gdpr returned HTTP {response.status}.")
+        return content
+
+    def action(self, kind, attributes):
+        body = (
+            f"{kind}\r\n[LTE_SMS_SENDNEWMSG#{STACK}#{STACK}]0,{len(attributes)}\r\n"
+            + "".join(attribute + "\r\n" for attribute in attributes)
+        )
+        data = self.encrypt(body)
+        encrypted = f"sign={self.sign(data, body)}\r\ndata={data}\r\n".encode("ascii")
+        result = self.decrypt(self.cgi_request(encrypted))
+        matches = re.findall(r"(?m)^(?:\[error\](-?\d+)|\s*\$\.ret=(-?\d+);?)\s*$", result)
+        errors = [first or second for first, second in matches]
+        if not errors:
+            raise RouterError("Router action response lacks an explicit result code.")
+        if any(int(code) != 0 for code in errors):
+            raise RouterError(f"Router action failed with error code {', '.join(errors)}.")
+        return result
+
+    def send(self, number, message, poll_seconds):
+        encoded = message.replace("\n", "\x12").replace("\r", "\x11")
+        self.action(2, ["index=1", "to=" + number, "textContent=" + encoded])
+        deadline = time.monotonic() + poll_seconds
+        while True:
+            response = self.action(1, ["sendResult"])
+            match = re.search(r"(?m)^sendResult=(\d+)\s*$", response)
+            if not match:
+                raise RouterError("SMS was submitted, but the router returned no send status. Do not retry blindly.")
+            status = int(match.group(1))
+            if status == 1:
+                return
+            if status == 2:
+                raise RouterError("SMS was submitted but the router reports busy. Check its outbox before retrying.")
+            if status != 3:
+                raise RouterError(f"SMS was submitted but the router reports failure (status {status}).")
+            if time.monotonic() >= deadline:
+                raise RouterError("SMS was submitted, but status is still pending. Check the outbox before retrying.")
+            time.sleep(0.5)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("number", help="destination number, e.g. +46700000000")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--message", help="message text (visible in process arguments)")
+    group.add_argument("--message-file", help="UTF-8 message file, or - to read standard input")
+    parser.add_argument("--router", default="http://mwlogin.net", help="router origin (default: %(default)s)")
+    parser.add_argument("--username", default="admin", help="local management username (default: %(default)s)")
+    parser.add_argument("--password-file", help="file containing the local router password; omit to prompt")
+    parser.add_argument("--ca-file", help="CA certificate to verify the router's HTTPS certificate")
+    parser.add_argument("--insecure", action="store_true", help="disable TLS certificate verification (trusted LAN only)")
+    parser.add_argument("--timeout", type=float, default=15, help="network timeout per request in seconds")
+    parser.add_argument("--poll-seconds", type=float, default=30, help="maximum time to poll SMS status")
+    args = parser.parse_args()
+    try:
+        url = urllib.parse.urlsplit(args.router)
+        if url.scheme not in ("http", "https") or not url.hostname or url.username or url.password or url.path not in ("", "/") or url.query or url.fragment:
+            raise RouterError("--router must be an HTTP(S) origin without a path or credentials.")
+        if args.timeout <= 0 or args.poll_seconds <= 0:
+            raise RouterError("Timeout values must be positive.")
+        if args.ca_file and args.insecure:
+            raise RouterError("Choose either --ca-file or --insecure, not both.")
+        if args.message is not None:
+            message = args.message
+        elif args.message_file == "-":
+            message = sys.stdin.read()
+        else:
+            message = Path(args.message_file).read_text(encoding="utf-8")
+        validate_message(args.number, message)
+        if args.password_file:
+            password = Path(args.password_file).read_text(encoding="utf-8").removesuffix("\n").removesuffix("\r")
+        else:
+            if not sys.stdin.isatty():
+                raise RouterError("For unattended use, provide --password-file.")
+            password = getpass.getpass("Router password: ")
+        if not password:
+            raise RouterError("Router password is empty.")
+        context = ssl.create_default_context(cafile=args.ca_file)
+        if args.insecure:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            print("Warning: TLS certificate verification is disabled.", file=sys.stderr)
+        if url.scheme == "http":
+            print("Warning: HTTP does not protect the router session on the network.", file=sys.stderr)
+        router = Router(args.router, args.username, password, context, args.timeout)
+        try:
+            router.login()
+            try:
+                router.send(args.number, message, args.poll_seconds)
+            except RouterError as exc:
+                raise RouterError(f"{exc} The SMS may have been submitted; check the router before retrying.") from exc
+        finally:
+            if router.authenticated:
+                try:
+                    router.logout()
+                except RouterError as exc:
+                    print(f"Warning: logout failed: {exc}", file=sys.stderr)
+        print("Router reports that the SMS was sent; recipient delivery is not confirmed.")
+    except (RouterError, OSError, UnicodeError, ssl.SSLError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
