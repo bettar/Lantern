@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Send an SMS through a Mercusys MB115-4G web interface.
+"""Read and manage SMS through a Mercusys MB115-4G web interface.
 
 Requires Python 3 and the cryptography package. Run with --help for options.
 """
@@ -31,6 +31,7 @@ except ImportError:
 
 
 STACK = "0,0,0,0,0,0"
+SMS_FIELDS = ["index", "from", "content", "receivedTime", "unread"]
 GSM = set(
     "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ"
     " !\"#¤%&'()*+,-./0123456789:;<=>?¡"
@@ -257,13 +258,76 @@ class Router:
         return content
 
     def action(self, kind, attributes):
-        body = (
-            f"{kind}\r\n[LTE_SMS_SENDNEWMSG#{STACK}#{STACK}]0,{len(attributes)}\r\n"
-            + "".join(attribute + "\r\n" for attribute in attributes)
-        )
+        return self.object_action(kind, "LTE_SMS_SENDNEWMSG", attributes)
+
+    def object_action(self, kind, oid, attributes=None, stack=STACK, pstack=STACK):
+        if kind not in (1, 2, 4, 5):
+            raise RouterError(f"Unsupported router action type: {kind}.")
+        if not re.fullmatch(r"[A-Za-z0-9_]+", oid):
+            raise RouterError("Invalid router object identifier.")
+        if not re.fullmatch(r"[0-9,]+", stack) or not re.fullmatch(r"[0-9,]+", pstack):
+            raise RouterError("Invalid router stack identifier.")
+        attributes = attributes or []
+        for attribute in attributes:
+            name, separator, value = attribute.partition("=")
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", name):
+                raise RouterError("Invalid router action attribute.")
+            if separator:
+                if "\r" in value or "\n" in value:
+                    raise RouterError("Invalid router action attribute.")
+            elif kind not in (1, 5):
+                raise RouterError("Invalid router action attribute.")
+        body = f"{kind}\r\n[{oid}#{stack}#{pstack}]0,{len(attributes)}\r\n"
+        body += "".join(attribute + "\r\n" for attribute in attributes)
+        if getattr(self, "debug", False):
+            fields = []
+            for attribute in attributes:
+                name, separator, value = attribute.partition("=")
+                fields.append(f"{name}={value}" if separator and name == "PageNumber" else name)
+            print(
+                f"DEBUG request action={kind} oid={oid} "
+                f"stack={'<entry>' if stack != STACK else '<default>'} fields={fields}",
+                file=sys.stderr,
+                flush=True,
+            )
         data = self.encrypt(body)
         encrypted = f"sign={self.sign(data, body)}\r\ndata={data}\r\n".encode("ascii")
         result = self.decrypt(self.cgi_request(encrypted))
+        if getattr(self, "debug", False):
+            header_shapes = []
+            field_names = set()
+            result_codes = []
+            for line in result.splitlines():
+                if line.startswith("[") and "]" in line:
+                    marker = line[1:line.index("]")]
+                    if marker == "error":
+                        match = re.match(r"\[error\](-?\d+)", line)
+                        if match:
+                            result_codes.append(match.group(1))
+                    else:
+                        parts = marker.split("#")
+                        shape = []
+                        for part in parts:
+                            if part == oid:
+                                shape.append("oid")
+                            elif re.fullmatch(r"[0-9,]+", part):
+                                shape.append("numeric-stack")
+                            else:
+                                shape.append("other")
+                        header_shapes.append(shape)
+                elif line.startswith("$.ret="):
+                    match = re.match(r"\$\.ret=(-?\d+)", line)
+                    if match:
+                        result_codes.append(match.group(1))
+                elif "=" in line:
+                    field_names.add(line.split("=", 1)[0])
+            print(
+                f"DEBUG response action={kind} oid={oid} "
+                f"object_count={len(header_shapes)} header_shapes={header_shapes} "
+                f"fields={sorted(field_names)} result_codes={result_codes}",
+                file=sys.stderr,
+                flush=True,
+            )
         matches = re.findall(r"(?m)^(?:\[error\](-?\d+)|\s*\$\.ret=(-?\d+);?)\s*$", result)
         errors = [first or second for first, second in matches]
         if not errors:
@@ -271,6 +335,90 @@ class Router:
         if any(int(code) != 0 for code in errors):
             raise RouterError(f"Router action failed with error code {', '.join(errors)}.")
         return result
+
+    @staticmethod
+    def parse_entries(response, oid):
+        entries = []
+        current = None
+        for line in response.splitlines():
+            if line.startswith("[") and "]" in line:
+                marker, separator, slot = line[1:].partition("]")
+                if not separator or not slot.strip().split(",", 1)[0].isdigit():
+                    current = None
+                    continue
+                fields = marker.split("#")
+                if len(fields) == 1 and re.fullmatch(r"[0-9,]+", fields[0]):
+                    current = {"id": fields[0], "__pstack": STACK}
+                elif len(fields) == 3 and fields[0] == oid:
+                    current = {"id": fields[1], "__pstack": fields[2]}
+                else:
+                    current = None
+                    continue
+                entries.append(current)
+            elif current is not None and "=" in line:
+                name, value = line.split("=", 1)
+                if re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", name):
+                    current[name] = value
+        return entries
+
+    def list_received(self):
+        entries = []
+        seen_ids = set()
+        oid = "LTE_SMS_RECVMSGENTRY"
+        for page in range(1, 101):
+            self.object_action(2, "LTE_SMS_RECVMSGBOX", [f"PageNumber={page}"])
+            response = self.object_action(5, oid, SMS_FIELDS)
+            page_entries = self.parse_entries(response, oid)
+            if not page_entries:
+                return entries
+            page_ids = [entry["id"] for entry in page_entries]
+            if any(not identifier for identifier in page_ids):
+                raise RouterError("Router returned an SMS without a stack ID.")
+            if len(set(page_ids)) != len(page_ids) or any(
+                identifier in seen_ids for identifier in page_ids
+            ):
+                raise RouterError(
+                    "Router repeated an SMS page; results may be incomplete. "
+                    "Provide the inbox pagination trace before using delete."
+                )
+            seen_ids.update(page_ids)
+            for entry in page_entries:
+                entry["__page"] = page
+            entries.extend(page_entries)
+        raise RouterError("Inbox exceeds the 100-page safety limit; results may be incomplete.")
+
+    def get_received(self, identifier):
+        if not re.fullmatch(r"[0-9,]+", identifier):
+            raise RouterError("SMS ID must be the opaque numeric stack ID returned by `list`.")
+        matches = [record for record in self.list_received() if record["id"] == identifier]
+        if len(matches) != 1:
+            raise RouterError(f"Router returned {len(matches)} SMS records for ID {identifier!r}.")
+        record = matches[0]
+        return {
+            "id": record["id"],
+            "index": record.get("index", ""),
+            "from": record.get("from", ""),
+            "content": record.get("content", ""),
+            "receivedTime": record.get("receivedTime", ""),
+            "unread": record.get("unread") == "1",
+        }
+
+    def delete_received(self, identifier):
+        if not re.fullmatch(r"[0-9,]+", identifier):
+            raise RouterError("SMS ID must be the opaque numeric stack ID returned by `list`.")
+        self.object_action(2, "LTE_SMS_RECVMSGBOX", ["PageNumber=0"])
+        self.object_action(1, "LTE_SMS_RECVMSGBOX", ["totalNumber"])
+        matches = [record for record in self.list_received() if record["id"] == identifier]
+        if len(matches) != 1:
+            raise RouterError(f"Router returned {len(matches)} SMS records for ID {identifier!r}; nothing was deleted.")
+        target = matches[0]
+        self.object_action(2, "LTE_SMS_RECVMSGBOX", [f"PageNumber={target['__page']}"])
+        response = self.object_action(5, "LTE_SMS_RECVMSGENTRY", SMS_FIELDS)
+        current = [record for record in self.parse_entries(response, "LTE_SMS_RECVMSGENTRY")
+                   if record["id"] == identifier]
+        if len(current) != 1 or any(current[0].get(field) != target.get(field) for field in SMS_FIELDS):
+            raise RouterError("Inbox changed while preparing deletion; nothing was deleted. List again.")
+        self.object_action(4, "LTE_SMS_RECVMSGENTRY", [], stack=identifier)
 
     def send(self, number, message, poll_seconds):
         encoded = message.replace("\n", "\x12").replace("\r", "\x11")
@@ -293,35 +441,69 @@ class Router:
             time.sleep(0.5)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("number", help="destination number, e.g. +46700000000")
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--message", help="message text (visible in process arguments)")
-    group.add_argument("--message-file", help="UTF-8 message file, or - to read standard input")
+def add_common_arguments(parser):
     parser.add_argument("--router", default="http://mwlogin.net", help="router origin (default: %(default)s)")
     parser.add_argument("--username", default="admin", help="local management username (default: %(default)s)")
     parser.add_argument("--password-file", help="file containing the local router password; omit to prompt")
     parser.add_argument("--ca-file", help="CA certificate to verify the router's HTTPS certificate")
     parser.add_argument("--insecure", action="store_true", help="disable TLS certificate verification (trusted LAN only)")
     parser.add_argument("--timeout", type=float, default=15, help="network timeout per request in seconds")
-    parser.add_argument("--poll-seconds", type=float, default=30, help="maximum time to poll SMS status")
-    args = parser.parse_args()
+    parser.add_argument("--debug", action="store_true", help="log redacted router action details to stderr")
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    commands = {"send", "list", "get", "delete"}
+    # Keep the original `NUMBER --message ...` syntax working.
+    if argv and argv[0] not in commands and argv[0] not in ("-h", "--help"):
+        argv.insert(0, "send")
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    send_parser = subparsers.add_parser("send", help="send an SMS")
+    add_common_arguments(send_parser)
+    send_parser.add_argument("number", help="destination number, e.g. +46700000000")
+    message_group = send_parser.add_mutually_exclusive_group(required=True)
+    message_group.add_argument("--message", help="message text (visible in process arguments)")
+    message_group.add_argument("--message-file", help="UTF-8 message file, or - to read standard input")
+    send_parser.add_argument("--poll-seconds", type=float, default=30, help="maximum time to poll SMS status")
+
+    list_parser = subparsers.add_parser("list", help="list received SMS messages as JSON")
+    add_common_arguments(list_parser)
+
+    get_parser = subparsers.add_parser("get", help="read one received SMS by ID")
+    add_common_arguments(get_parser)
+    get_parser.add_argument("id", help="opaque stack ID returned by `list`")
+
+    delete_parser = subparsers.add_parser("delete", help="delete one received SMS by ID")
+    add_common_arguments(delete_parser)
+    delete_parser.add_argument("id", help="opaque stack ID returned by `list`")
+    delete_parser.add_argument("--yes", action="store_true", help="skip the interactive delete confirmation")
+
+    args = parser.parse_args(argv)
     try:
         url = urllib.parse.urlsplit(args.router)
         if url.scheme not in ("http", "https") or not url.hostname or url.username or url.password or url.path not in ("", "/") or url.query or url.fragment:
             raise RouterError("--router must be an HTTP(S) origin without a path or credentials.")
-        if args.timeout <= 0 or args.poll_seconds <= 0:
+        if args.timeout <= 0 or (args.command == "send" and args.poll_seconds <= 0):
             raise RouterError("Timeout values must be positive.")
         if args.ca_file and args.insecure:
             raise RouterError("Choose either --ca-file or --insecure, not both.")
-        if args.message is not None:
-            message = args.message
-        elif args.message_file == "-":
-            message = sys.stdin.read()
-        else:
-            message = Path(args.message_file).read_text(encoding="utf-8")
-        validate_message(args.number, message)
+        if args.command == "send":
+            if args.message is not None:
+                message = args.message
+            elif args.message_file == "-":
+                message = sys.stdin.read()
+            else:
+                message = Path(args.message_file).read_text(encoding="utf-8")
+            validate_message(args.number, message)
+        if args.command == "delete" and not args.yes:
+            if not sys.stdin.isatty():
+                raise RouterError("Delete requires terminal confirmation; use --yes to confirm explicitly.")
+            if input(f"Delete received SMS {args.id!r}? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("Delete cancelled.")
+                return 0
         if args.password_file:
             password = Path(args.password_file).read_text(encoding="utf-8").removesuffix("\n").removesuffix("\r")
         else:
@@ -338,19 +520,38 @@ def main():
         if url.scheme == "http":
             print("Warning: HTTP does not protect the router session on the network.", file=sys.stderr)
         router = Router(args.router, args.username, password, context, args.timeout)
+        router.debug = args.debug
         try:
             router.login()
-            try:
-                router.send(args.number, message, args.poll_seconds)
-            except RouterError as exc:
-                raise RouterError(f"{exc} The SMS may have been submitted; check the router before retrying.") from exc
+            if args.command == "send":
+                try:
+                    router.send(args.number, message, args.poll_seconds)
+                except RouterError as exc:
+                    raise RouterError(f"{exc} The SMS may have been submitted; check the router before retrying.") from exc
+            elif args.command == "list":
+                entries = router.list_received()
+                messages = [{
+                    "id": entry["id"],
+                    "index": entry.get("index", ""),
+                    "from": entry.get("from", ""),
+                    "content": entry.get("content", ""),
+                    "receivedTime": entry.get("receivedTime", ""),
+                    "unread": entry.get("unread") == "1",
+                } for entry in entries]
+                print(json.dumps({"count": len(messages), "messages": messages}, ensure_ascii=False, indent=2))
+            elif args.command == "get":
+                print(json.dumps(router.get_received(args.id), ensure_ascii=False, indent=2))
+            else:
+                router.delete_received(args.id)
+                print(json.dumps({"deleted": True, "id": args.id}, ensure_ascii=False))
         finally:
             if router.authenticated:
                 try:
                     router.logout()
                 except RouterError as exc:
                     print(f"Warning: logout failed: {exc}", file=sys.stderr)
-        print("Router reports that the SMS was sent; recipient delivery is not confirmed.")
+        if args.command == "send":
+            print("Router reports that the SMS was sent; recipient delivery is not confirmed.")
     except (RouterError, OSError, UnicodeError, ssl.SSLError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
