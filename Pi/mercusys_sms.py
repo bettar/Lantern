@@ -32,6 +32,11 @@ except ImportError:
 
 STACK = "0,0,0,0,0,0"
 SMS_FIELDS = ["index", "from", "content", "receivedTime", "unread"]
+MAILBOXES = {
+    "inbox": ("LTE_SMS_RECVMSGBOX", "LTE_SMS_RECVMSGENTRY", SMS_FIELDS),
+    "outbox": ("LTE_SMS_SENDMSGBOX", "LTE_SMS_SENDMSGENTRY", ["index", "to", "content", "sendTime"]),
+    "drafts": ("LTE_SMS_DRAFTMSGBOX", "LTE_SMS_DRAFTMSGENTRY", ["index", "to", "content"]),
+}
 GSM = set(
     "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ"
     " !\"#¤%&'()*+,-./0123456789:;<=>?¡"
@@ -43,6 +48,19 @@ GSM_EXT = set("^{}\\[~]|€")
 
 class RouterError(Exception):
     pass
+
+
+def display_entry(entry, mailbox):
+    fields = MAILBOXES[mailbox][2]
+    result = {"id": entry["id"]}
+    for field in fields:
+        value = entry.get(field, "")
+        if field == "content":
+            value = value.replace("\x12", "\n").replace("\x11", "\r")
+        elif field == "unread":
+            value = value == "1"
+        result[field] = value
+    return result
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -361,13 +379,16 @@ class Router:
                     current[name] = value
         return entries
 
-    def list_received(self):
+    def list_box(self, mailbox):
         entries = []
         seen_ids = set()
-        oid = "LTE_SMS_RECVMSGENTRY"
+        box_oid, oid, fields = MAILBOXES[mailbox]
+        if mailbox != "inbox":
+            self.object_action(2, box_oid, ["PageNumber=0"])
+            self.object_action(1, box_oid, ["totalNumber"])
         for page in range(1, 101):
-            self.object_action(2, "LTE_SMS_RECVMSGBOX", [f"PageNumber={page}"])
-            response = self.object_action(5, oid, SMS_FIELDS)
+            self.object_action(2, box_oid, [f"PageNumber={page}"])
+            response = self.object_action(5, oid, fields)
             page_entries = self.parse_entries(response, oid)
             if not page_entries:
                 return entries
@@ -379,46 +400,78 @@ class Router:
             ):
                 raise RouterError(
                     "Router repeated an SMS page; results may be incomplete. "
-                    "Provide the inbox pagination trace before using delete."
+                    f"Provide the {mailbox} pagination trace before using delete."
                 )
             seen_ids.update(page_ids)
             for entry in page_entries:
                 entry["__page"] = page
             entries.extend(page_entries)
-        raise RouterError("Inbox exceeds the 100-page safety limit; results may be incomplete.")
+        raise RouterError(f"{mailbox} exceeds the 100-page safety limit; results may be incomplete.")
 
-    def get_received(self, identifier):
+    def list_received(self):
+        return self.list_box("inbox")
+
+    def get_box_entry(self, mailbox, identifier):
         if not re.fullmatch(r"[0-9,]+", identifier):
             raise RouterError("SMS ID must be the opaque numeric stack ID returned by `list`.")
-        matches = [record for record in self.list_received() if record["id"] == identifier]
+        matches = [record for record in self.list_box(mailbox) if record["id"] == identifier]
         if len(matches) != 1:
             raise RouterError(f"Router returned {len(matches)} SMS records for ID {identifier!r}.")
-        record = matches[0]
-        return {
-            "id": record["id"],
-            "index": record.get("index", ""),
-            "from": record.get("from", ""),
-            "content": record.get("content", ""),
-            "receivedTime": record.get("receivedTime", ""),
-            "unread": record.get("unread") == "1",
-        }
+        return matches[0]
 
-    def delete_received(self, identifier):
+    def get_received(self, identifier):
+        return display_entry(self.get_box_entry("inbox", identifier), "inbox")
+
+    def delete_box_entry(self, mailbox, identifier, expected=None):
         if not re.fullmatch(r"[0-9,]+", identifier):
             raise RouterError("SMS ID must be the opaque numeric stack ID returned by `list`.")
-        self.object_action(2, "LTE_SMS_RECVMSGBOX", ["PageNumber=0"])
-        self.object_action(1, "LTE_SMS_RECVMSGBOX", ["totalNumber"])
-        matches = [record for record in self.list_received() if record["id"] == identifier]
-        if len(matches) != 1:
-            raise RouterError(f"Router returned {len(matches)} SMS records for ID {identifier!r}; nothing was deleted.")
-        target = matches[0]
-        self.object_action(2, "LTE_SMS_RECVMSGBOX", [f"PageNumber={target['__page']}"])
-        response = self.object_action(5, "LTE_SMS_RECVMSGENTRY", SMS_FIELDS)
-        current = [record for record in self.parse_entries(response, "LTE_SMS_RECVMSGENTRY")
+        box_oid, entry_oid, fields = MAILBOXES[mailbox]
+        if mailbox == "inbox":
+            self.object_action(2, box_oid, ["PageNumber=0"])
+            self.object_action(1, box_oid, ["totalNumber"])
+        target = self.get_box_entry(mailbox, identifier)
+        if expected is not None and any(target.get(field) != expected.get(field) for field in fields):
+            raise RouterError(f"{mailbox} changed; original message was not deleted.")
+        self.object_action(2, box_oid, [f"PageNumber={target['__page']}"])
+        response = self.object_action(5, entry_oid, fields)
+        current = [record for record in self.parse_entries(response, entry_oid)
                    if record["id"] == identifier]
-        if len(current) != 1 or any(current[0].get(field) != target.get(field) for field in SMS_FIELDS):
-            raise RouterError("Inbox changed while preparing deletion; nothing was deleted. List again.")
-        self.object_action(4, "LTE_SMS_RECVMSGENTRY", [], stack=identifier)
+        if len(current) != 1 or any(current[0].get(field) != target.get(field) for field in fields):
+            raise RouterError(f"{mailbox} changed while preparing deletion; nothing was deleted. List again.")
+        self.object_action(4, entry_oid, [], stack=identifier)
+
+    def delete_received(self, identifier):
+        self.delete_box_entry("inbox", identifier)
+
+    def save_draft(self, number, message):
+        validate_message(number, message)
+        encoded = message.replace("\n", "\x12").replace("\r", "\x11")
+        self.action(2, ["index=2", "to=" + number, "textContent=" + encoded])
+
+    def get_settings(self):
+        response = self.object_action(1, "LTE_SMS_CONFIG", ["messageCenter", "messageCenterNumber"])
+        values = {}
+        for line in response.splitlines():
+            if "=" in line and not line.startswith("$"):
+                name, value = line.split("=", 1)
+                if name in ("messageCenter", "messageCenterNumber"):
+                    if name in values:
+                        raise RouterError("Router returned duplicate SMS settings.")
+                    values[name] = value
+        if values.get("messageCenter") not in ("0", "1") or "messageCenterNumber" not in values:
+            raise RouterError("Router returned incomplete or invalid SMS settings.")
+        return values
+
+    def set_settings(self, enabled, number):
+        current = self.get_settings()
+        if enabled:
+            if current["messageCenterNumber"] == "CDMANOCENT":
+                raise RouterError("Router reports that this modem does not support a message center.")
+            if not re.fullmatch(r"\+?[0-9]+", number) or len(number) >= 20:
+                raise RouterError("Message Center Number must contain 1–19 characters: digits and an optional leading +.")
+        self.object_action(2, "LTE_SMS_CONFIG", [
+            f"messageCenter={int(enabled)}", "messageCenterNumber=" + (number if enabled else "")
+        ])
 
     def send(self, number, message, poll_seconds):
         encoded = message.replace("\n", "\x12").replace("\r", "\x11")
@@ -451,9 +504,31 @@ def add_common_arguments(parser):
     parser.add_argument("--debug", action="store_true", help="log redacted router action details to stderr")
 
 
+def add_message_arguments(parser, required=False):
+    group = parser.add_mutually_exclusive_group(required=required)
+    group.add_argument("--message", help="message text (visible in process arguments)")
+    group.add_argument("--message-file", help="UTF-8 message file, or - to read standard input")
+
+
+def read_message_argument(args):
+    if args.message is not None:
+        return args.message
+    if args.message_file == "-":
+        return sys.stdin.read()
+    if args.message_file is not None:
+        return Path(args.message_file).read_text(encoding="utf-8")
+    return None
+
+
+def confirm(prompt):
+    if not sys.stdin.isatty():
+        raise RouterError("This operation requires terminal confirmation; use --yes to confirm explicitly.")
+    return input(prompt + " [y/N] ").strip().lower() in ("y", "yes")
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    commands = {"send", "list", "get", "delete"}
+    commands = {"send", "list", "get", "delete", "outbox", "drafts", "settings"}
     # Keep the original `NUMBER --message ...` syntax working.
     if argv and argv[0] not in commands and argv[0] not in ("-h", "--help"):
         argv.insert(0, "send")
@@ -464,9 +539,7 @@ def main(argv=None):
     send_parser = subparsers.add_parser("send", help="send an SMS")
     add_common_arguments(send_parser)
     send_parser.add_argument("number", help="destination number, e.g. +46700000000")
-    message_group = send_parser.add_mutually_exclusive_group(required=True)
-    message_group.add_argument("--message", help="message text (visible in process arguments)")
-    message_group.add_argument("--message-file", help="UTF-8 message file, or - to read standard input")
+    add_message_arguments(send_parser, required=True)
     send_parser.add_argument("--poll-seconds", type=float, default=30, help="maximum time to poll SMS status")
 
     list_parser = subparsers.add_parser("list", help="list received SMS messages as JSON")
@@ -481,28 +554,74 @@ def main(argv=None):
     delete_parser.add_argument("id", help="opaque stack ID returned by `list`")
     delete_parser.add_argument("--yes", action="store_true", help="skip the interactive delete confirmation")
 
+    for mailbox in ("outbox", "drafts"):
+        box_parser = subparsers.add_parser(mailbox, help=f"manage {mailbox} messages")
+        box_commands = box_parser.add_subparsers(dest="box_command", required=True)
+        for verb in ("list", "get", "delete"):
+            command = box_commands.add_parser(verb)
+            add_common_arguments(command)
+            if verb != "list":
+                command.add_argument("id", help="opaque stack ID from this mailbox's list")
+            if verb == "delete":
+                command.add_argument("--yes", action="store_true", help="confirm deletion")
+        if mailbox == "outbox":
+            forward = box_commands.add_parser("forward", help="send an outbox message to a destination")
+            add_common_arguments(forward)
+            forward.add_argument("id")
+            forward.add_argument("--to", required=True, help="destination number")
+            add_message_arguments(forward)
+            forward.add_argument("--poll-seconds", type=float, default=30)
+        else:
+            create = box_commands.add_parser("create", help="save a new draft")
+            add_common_arguments(create)
+            create.add_argument("number", help="destination number")
+            add_message_arguments(create, required=True)
+            for verb in ("edit", "send"):
+                command = box_commands.add_parser(verb)
+                add_common_arguments(command)
+                command.add_argument("id")
+                command.add_argument("--to", help="replace the destination number")
+                add_message_arguments(command)
+                if verb == "send":
+                    command.add_argument("--poll-seconds", type=float, default=30)
+
+    settings_parser = subparsers.add_parser("settings", help="view or change SMS settings")
+    settings_commands = settings_parser.add_subparsers(dest="settings_command", required=True)
+    settings_get = settings_commands.add_parser("get")
+    add_common_arguments(settings_get)
+    settings_set = settings_commands.add_parser("set")
+    add_common_arguments(settings_set)
+    settings_set.add_argument("--center", choices=("on", "off"), required=True)
+    settings_set.add_argument("--number", help="Message Center Number, required when on")
+    settings_set.add_argument("--yes", action="store_true", help="confirm the settings change")
+
     args = parser.parse_args(argv)
     try:
         url = urllib.parse.urlsplit(args.router)
         if url.scheme not in ("http", "https") or not url.hostname or url.username or url.password or url.path not in ("", "/") or url.query or url.fragment:
             raise RouterError("--router must be an HTTP(S) origin without a path or credentials.")
-        if args.timeout <= 0 or (args.command == "send" and args.poll_seconds <= 0):
+        if args.timeout <= 0 or (hasattr(args, "poll_seconds") and args.poll_seconds <= 0):
             raise RouterError("Timeout values must be positive.")
         if args.ca_file and args.insecure:
             raise RouterError("Choose either --ca-file or --insecure, not both.")
-        if args.command == "send":
-            if args.message is not None:
-                message = args.message
-            elif args.message_file == "-":
-                message = sys.stdin.read()
-            else:
-                message = Path(args.message_file).read_text(encoding="utf-8")
+        message = read_message_argument(args) if hasattr(args, "message") else None
+        if args.command == "send" or (args.command == "drafts" and args.box_command == "create"):
             validate_message(args.number, message)
-        if args.command == "delete" and not args.yes:
-            if not sys.stdin.isatty():
-                raise RouterError("Delete requires terminal confirmation; use --yes to confirm explicitly.")
-            if input(f"Delete received SMS {args.id!r}? [y/N] ").strip().lower() not in ("y", "yes"):
+        if args.command == "drafts" and args.box_command == "edit" and args.to is None and message is None:
+            raise RouterError("Draft edit requires --to, --message, or --message-file.")
+        if args.command == "settings" and args.settings_command == "set":
+            if (args.center == "on") != (args.number is not None):
+                raise RouterError("--number is required with --center on and must be omitted with --center off.")
+        is_delete = args.command == "delete" or (
+            args.command in ("outbox", "drafts") and args.box_command == "delete"
+        )
+        if is_delete and not args.yes:
+            if not confirm(f"Delete SMS {args.id!r}?"):
                 print("Delete cancelled.")
+                return 0
+        if args.command == "settings" and args.settings_command == "set" and not args.yes:
+            if not confirm(f"Change Message Center setting to {args.center}?"):
+                print("Settings change cancelled.")
                 return 0
         if args.password_file:
             password = Path(args.password_file).read_text(encoding="utf-8").removesuffix("\n").removesuffix("\r")
@@ -530,20 +649,65 @@ def main(argv=None):
                     raise RouterError(f"{exc} The SMS may have been submitted; check the router before retrying.") from exc
             elif args.command == "list":
                 entries = router.list_received()
-                messages = [{
-                    "id": entry["id"],
-                    "index": entry.get("index", ""),
-                    "from": entry.get("from", ""),
-                    "content": entry.get("content", ""),
-                    "receivedTime": entry.get("receivedTime", ""),
-                    "unread": entry.get("unread") == "1",
-                } for entry in entries]
+                messages = [display_entry(entry, "inbox") for entry in entries]
                 print(json.dumps({"count": len(messages), "messages": messages}, ensure_ascii=False, indent=2))
             elif args.command == "get":
                 print(json.dumps(router.get_received(args.id), ensure_ascii=False, indent=2))
-            else:
+            elif args.command == "delete":
                 router.delete_received(args.id)
                 print(json.dumps({"deleted": True, "id": args.id}, ensure_ascii=False))
+            elif args.command == "settings":
+                if args.settings_command == "get":
+                    print(json.dumps(router.get_settings(), ensure_ascii=False, indent=2))
+                else:
+                    router.set_settings(args.center == "on", args.number)
+                    print("Router accepted the SMS settings change; verify it in the web interface.")
+            elif args.box_command == "list":
+                entries = router.list_box(args.command)
+                messages = [display_entry(entry, args.command) for entry in entries]
+                print(json.dumps({"count": len(messages), "messages": messages}, ensure_ascii=False, indent=2))
+            elif args.box_command == "get":
+                record = router.get_box_entry(args.command, args.id)
+                print(json.dumps(display_entry(record, args.command), ensure_ascii=False, indent=2))
+            elif args.box_command == "delete":
+                router.delete_box_entry(args.command, args.id)
+                print(json.dumps({"deleted": True, "id": args.id}, ensure_ascii=False))
+            elif args.command == "drafts" and args.box_command == "create":
+                try:
+                    router.save_draft(args.number, message)
+                except RouterError as exc:
+                    raise RouterError(f"{exc} The draft may have been saved; check Drafts before retrying.") from exc
+                print("Router accepted the draft; verify it in Drafts.")
+            else:
+                record = router.get_box_entry(args.command, args.id)
+                shown = display_entry(record, args.command)
+                number = args.to if args.to is not None else shown["to"]
+                text = message if message is not None else shown["content"]
+                validate_message(number, text)
+                if args.command == "drafts" and args.box_command == "edit":
+                    if number == shown["to"] and text == shown["content"]:
+                        print("Draft unchanged.")
+                    else:
+                        try:
+                            router.save_draft(number, text)
+                        except RouterError as exc:
+                            raise RouterError(f"{exc} A replacement draft may have been saved; check Drafts before retrying.") from exc
+                        try:
+                            router.delete_box_entry("drafts", args.id, expected=record)
+                        except RouterError as exc:
+                            raise RouterError(f"{exc} Replacement draft was saved; original deletion is unconfirmed. Check Drafts before retrying.") from exc
+                        print("Router accepted the replacement draft and deletion of the original; verify Drafts.")
+                else:
+                    try:
+                        router.send(number, text, args.poll_seconds)
+                    except RouterError as exc:
+                        raise RouterError(f"{exc} The SMS may have been submitted; check the outbox before retrying. Any original draft was not deleted by the client.") from exc
+                    if args.command == "drafts":
+                        try:
+                            router.delete_box_entry("drafts", args.id, expected=record)
+                        except RouterError as exc:
+                            raise RouterError(f"{exc} The router reported the SMS sent; draft deletion is unconfirmed. Check Drafts and the outbox before retrying.") from exc
+                    print("Router reports that the SMS was sent; recipient delivery is not confirmed.")
         finally:
             if router.authenticated:
                 try:
