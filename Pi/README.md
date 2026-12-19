@@ -7,6 +7,8 @@ The hardware that is actually sending out the SMS is a router [Microsys MB115-4G
 
 ---
 
+To avoid having to supply the `router` parameter, put `mwlogin.net` in the hosts file
+
 # Usage on macOS
 
 		cd ~/Downloads

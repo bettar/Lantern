@@ -2,6 +2,8 @@
 
 A small, offline iPhone-to-Raspberry Pi command panel. The iOS app (Objective-C, iOS 15 or later) talks directly to a Python 3.9+ server over the local Wi-Fi network. The Pi needs the `gpiozero` package and a working GPIO backend; no Internet connection is required during operation.
 
+{This repository also includes a Python script to send and manage SMS through a WiFi router + SIM, from any device on the LAN to any real phone number anywhere on earth. An application could be to receive an SMS (wherever you are) when the main door of the holiday house is opened. Note that SMS}
+
 ## What the buttons do
 
 The first button controls a relay on **BCM GPIO 17** (physical header pin 11). Its label shows the next action: **Light On** when the Pi last set the relay off, and **Light Off** when it last set it on. The Pi starts with the relay commanded off. Labels reflect the last successfully commanded GPIO state, not a sensor measurement of the actual relay or light. If another client changes the light, tap Refresh to update the display.
